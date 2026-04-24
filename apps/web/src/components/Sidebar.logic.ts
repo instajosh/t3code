@@ -38,6 +38,12 @@ export interface ThreadStatusPill {
   pulse: boolean;
 }
 
+export interface SidebarProjectTint {
+  background: string;
+  badgeBackground: string;
+  border: string;
+}
+
 const THREAD_STATUS_PRIORITY: Record<ThreadStatusPill["label"], number> = {
   "Pending Approval": 5,
   "Awaiting Input": 4,
@@ -46,6 +52,28 @@ const THREAD_STATUS_PRIORITY: Record<ThreadStatusPill["label"], number> = {
   "Plan Ready": 2,
   Completed: 1,
 };
+
+const FNV_OFFSET_BASIS_32 = 0x811c9dc5;
+const FNV_PRIME_32 = 0x01000193;
+
+function hashString32(value: string): number {
+  let hash = FNV_OFFSET_BASIS_32;
+  for (let index = 0; index < value.length; index += 1) {
+    hash ^= value.charCodeAt(index);
+    hash = Math.imul(hash, FNV_PRIME_32);
+  }
+  return hash >>> 0;
+}
+
+export function resolveSidebarProjectTint(projectKey: string): SidebarProjectTint {
+  const hue = hashString32(projectKey) % 360;
+
+  return {
+    background: `color-mix(in oklab, hsl(${hue} 48% 60%) 9%, transparent)`,
+    badgeBackground: `color-mix(in oklab, hsl(${hue} 48% 60%) 16%, transparent)`,
+    border: `color-mix(in oklab, hsl(${hue} 48% 54%) 20%, transparent)`,
+  };
+}
 
 type ThreadStatusInput = Pick<
   SidebarThreadSummary,
@@ -465,25 +493,32 @@ export function getFallbackThreadIdAfterDelete<
   threads: readonly T[];
   deletedThreadId: T["id"];
   sortOrder: SidebarThreadSortOrder;
+  preferredThreadIds?: readonly T["id"][];
   deletedThreadIds?: ReadonlySet<T["id"]>;
 }): T["id"] | null {
-  const { deletedThreadId, deletedThreadIds, sortOrder, threads } = input;
+  const { deletedThreadId, deletedThreadIds, preferredThreadIds, sortOrder, threads } = input;
   const deletedThread = threads.find((thread) => thread.id === deletedThreadId);
   if (!deletedThread) {
     return null;
   }
 
-  return (
-    sortThreads(
-      threads.filter(
-        (thread) =>
-          thread.projectId === deletedThread.projectId &&
-          thread.id !== deletedThreadId &&
-          !deletedThreadIds?.has(thread.id),
-      ),
-      sortOrder,
-    )[0]?.id ?? null
+  const remainingProjectThreads = threads.filter(
+    (thread) =>
+      thread.projectId === deletedThread.projectId &&
+      thread.id !== deletedThreadId &&
+      !deletedThreadIds?.has(thread.id),
   );
+
+  if (sortOrder === "manual" && preferredThreadIds) {
+    const remainingThreadIds = new Set(remainingProjectThreads.map((thread) => thread.id));
+    for (const threadId of preferredThreadIds) {
+      if (remainingThreadIds.has(threadId)) {
+        return threadId;
+      }
+    }
+  }
+
+  return sortThreads(remainingProjectThreads, sortOrder)[0]?.id ?? null;
 }
 export function getProjectSortTimestamp(
   project: SidebarProject,

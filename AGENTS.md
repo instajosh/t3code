@@ -2,6 +2,7 @@
 
 ## Task Completion Requirements
 
+- Source the `mise` environment before running any `bun` or other JavaScript-related commands, for example: `eval "$(mise env)"`.
 - All of `bun fmt`, `bun lint`, and `bun typecheck` must pass before considering tasks completed.
 - NEVER run `bun test`. Always use `bun run test` (runs Vitest).
 

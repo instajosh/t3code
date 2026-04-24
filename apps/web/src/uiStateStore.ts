@@ -19,6 +19,7 @@ export interface PersistedUiState {
   collapsedProjectCwds?: string[];
   expandedProjectCwds?: string[];
   projectOrderCwds?: string[];
+  threadOrderIds?: string[];
   threadChangedFilesExpandedById?: Record<string, Record<string, boolean>>;
 }
 
@@ -29,6 +30,7 @@ export interface UiProjectState {
 
 export interface UiThreadState {
   threadLastVisitedAtById: Record<string, string>;
+  threadOrder: string[];
   threadChangedFilesExpandedById: Record<string, Record<string, boolean>>;
 }
 
@@ -51,12 +53,14 @@ const initialState: UiState = {
   projectExpandedById: {},
   projectOrder: [],
   threadLastVisitedAtById: {},
+  threadOrder: [],
   threadChangedFilesExpandedById: {},
 };
 
 const persistedCollapsedProjectCwds = new Set<string>();
 const persistedExpandedProjectCwds = new Set<string>();
 const persistedProjectOrderCwds: string[] = [];
+const persistedThreadOrderIds: string[] = [];
 // Pre-fix persisted shape only listed expanded cwds, so anything not listed
 // was treated as collapsed. Track whether the loaded blob carried the new
 // `collapsedProjectCwds` field so we can preserve that legacy semantic for
@@ -88,6 +92,14 @@ function readPersistedState(): UiState {
     hydratePersistedProjectState(parsed);
     return {
       ...initialState,
+      threadOrder: Array.isArray(parsed.threadOrderIds)
+        ? parsed.threadOrderIds.filter(
+            (threadId, index, threadIds) =>
+              typeof threadId === "string" &&
+              threadId.length > 0 &&
+              threadIds.indexOf(threadId) === index,
+          )
+        : [],
       threadChangedFilesExpandedById: sanitizePersistedThreadChangedFilesExpanded(
         parsed.threadChangedFilesExpandedById,
       ),
@@ -129,6 +141,7 @@ export function hydratePersistedProjectState(parsed: PersistedUiState): void {
   persistedCollapsedProjectCwds.clear();
   persistedExpandedProjectCwds.clear();
   persistedProjectOrderCwds.length = 0;
+  persistedThreadOrderIds.length = 0;
   persistedProjectStateUsesLegacyShape = !Array.isArray(parsed.collapsedProjectCwds);
   for (const cwd of parsed.collapsedProjectCwds ?? []) {
     if (typeof cwd === "string" && cwd.length > 0) {
@@ -143,6 +156,15 @@ export function hydratePersistedProjectState(parsed: PersistedUiState): void {
   for (const cwd of parsed.projectOrderCwds ?? []) {
     if (typeof cwd === "string" && cwd.length > 0 && !persistedProjectOrderCwds.includes(cwd)) {
       persistedProjectOrderCwds.push(cwd);
+    }
+  }
+  for (const threadId of parsed.threadOrderIds ?? []) {
+    if (
+      typeof threadId === "string" &&
+      threadId.length > 0 &&
+      !persistedThreadOrderIds.includes(threadId)
+    ) {
+      persistedThreadOrderIds.push(threadId);
     }
   }
 }
@@ -179,6 +201,7 @@ export function persistState(state: UiState): void {
         collapsedProjectCwds,
         expandedProjectCwds,
         projectOrderCwds,
+        threadOrderIds: state.threadOrder,
         threadChangedFilesExpandedById,
       } satisfies PersistedUiState),
     );
@@ -213,6 +236,10 @@ function projectOrdersEqual(left: readonly string[], right: readonly string[]): 
   return (
     left.length === right.length && left.every((projectId, index) => projectId === right[index])
   );
+}
+
+function threadOrdersEqual(left: readonly string[], right: readonly string[]): boolean {
+  return left.length === right.length && left.every((threadId, index) => threadId === right[index]);
 }
 
 function nestedBooleanRecordsEqual(
@@ -404,8 +431,51 @@ export function syncThreads(state: UiState, threads: readonly SyncThreadInput[])
       retainedThreadIds.has(threadId),
     ),
   );
+  const persistedThreadOrderById = new Map(
+    persistedThreadOrderIds.map((threadId, index) => [threadId, index] as const),
+  );
+  const nextThreadOrder =
+    state.threadOrder.length > 0
+      ? (() => {
+          const usedThreadIds = new Set<string>();
+          const orderedThreadIds: string[] = [];
+
+          for (const threadId of state.threadOrder) {
+            if (!retainedThreadIds.has(threadId) || usedThreadIds.has(threadId)) {
+              continue;
+            }
+            usedThreadIds.add(threadId);
+            orderedThreadIds.push(threadId);
+          }
+
+          for (const thread of threads) {
+            if (usedThreadIds.has(thread.key)) {
+              continue;
+            }
+            usedThreadIds.add(thread.key);
+            orderedThreadIds.push(thread.key);
+          }
+
+          return orderedThreadIds;
+        })()
+      : threads
+          .map((thread, index) => ({
+            id: thread.key,
+            incomingIndex: index,
+            orderIndex:
+              persistedThreadOrderById.get(thread.key) ?? persistedThreadOrderIds.length + index,
+          }))
+          .toSorted((left, right) => {
+            const byOrder = left.orderIndex - right.orderIndex;
+            if (byOrder !== 0) {
+              return byOrder;
+            }
+            return left.incomingIndex - right.incomingIndex;
+          })
+          .map((thread) => thread.id);
   if (
     recordsEqual(state.threadLastVisitedAtById, nextThreadLastVisitedAtById) &&
+    threadOrdersEqual(state.threadOrder, nextThreadOrder) &&
     nestedBooleanRecordsEqual(
       state.threadChangedFilesExpandedById,
       nextThreadChangedFilesExpandedById,
@@ -416,6 +486,7 @@ export function syncThreads(state: UiState, threads: readonly SyncThreadInput[])
   return {
     ...state,
     threadLastVisitedAtById: nextThreadLastVisitedAtById,
+    threadOrder: nextThreadOrder,
     threadChangedFilesExpandedById: nextThreadChangedFilesExpandedById,
   };
 }
@@ -599,6 +670,38 @@ export function reorderProjects(
   };
 }
 
+export function reorderThreads(
+  state: UiState,
+  draggedThreadId: string,
+  targetThreadId: string,
+): UiState {
+  if (draggedThreadId === targetThreadId) {
+    return state;
+  }
+
+  const originalTargetIndex = state.threadOrder.indexOf(targetThreadId);
+  const draggedIndex = state.threadOrder.indexOf(draggedThreadId);
+  if (originalTargetIndex < 0 || draggedIndex < 0) {
+    return state;
+  }
+
+  const threadOrder = [...state.threadOrder];
+  const [removed] = threadOrder.splice(draggedIndex, 1);
+  if (!removed) {
+    return state;
+  }
+  const targetIndex = threadOrder.indexOf(targetThreadId);
+  if (targetIndex < 0) {
+    return state;
+  }
+  threadOrder.splice(targetIndex, 0, removed);
+
+  return {
+    ...state,
+    threadOrder,
+  };
+}
+
 interface UiStateStore extends UiState {
   syncProjects: (projects: readonly SyncProjectInput[]) => void;
   syncThreads: (threads: readonly SyncThreadInput[]) => void;
@@ -612,6 +715,7 @@ interface UiStateStore extends UiState {
     draggedProjectIds: readonly string[],
     targetProjectIds: readonly string[],
   ) => void;
+  reorderThreads: (draggedThreadId: string, targetThreadId: string) => void;
 }
 
 export const useUiStateStore = create<UiStateStore>((set) => ({
@@ -630,6 +734,8 @@ export const useUiStateStore = create<UiStateStore>((set) => ({
     set((state) => setProjectExpanded(state, projectId, expanded)),
   reorderProjects: (draggedProjectIds, targetProjectIds) =>
     set((state) => reorderProjects(state, draggedProjectIds, targetProjectIds)),
+  reorderThreads: (draggedThreadId, targetThreadId) =>
+    set((state) => reorderThreads(state, draggedThreadId, targetThreadId)),
 }));
 
 useUiStateStore.subscribe((state) => debouncedPersistState.maybeExecute(state));

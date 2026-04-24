@@ -3,6 +3,7 @@ import {
   ArrowUpDownIcon,
   ChevronRightIcon,
   CloudIcon,
+  FolderIcon,
   GitPullRequestIcon,
   PlusIcon,
   SearchIcon,
@@ -39,7 +40,6 @@ import { CSS } from "@dnd-kit/utilities";
 import {
   type ContextMenuItem,
   type DesktopUpdateState,
-  ProjectId,
   type ScopedThreadRef,
   type SidebarProjectGroupingMode,
   type ThreadEnvMode,
@@ -121,6 +121,7 @@ import {
 import { Input } from "./ui/input";
 import {
   Menu,
+  MenuCheckboxItem,
   MenuGroup,
   MenuPopup,
   MenuRadioGroup,
@@ -151,13 +152,13 @@ import {
   resolveAdjacentThreadId,
   isContextMenuPointerDown,
   resolveProjectStatusIndicator,
+  resolveSidebarProjectTint,
   resolveSidebarNewThreadSeedContext,
   resolveSidebarNewThreadEnvMode,
   resolveThreadRowClassName,
   resolveThreadStatusPill,
   orderItemsByPreferredIds,
   shouldClearThreadSelectionOnMouseDown,
-  sortProjectsForSidebar,
   useThreadJumpHintVisibility,
   ThreadStatusPill,
 } from "./Sidebar.logic";
@@ -179,8 +180,6 @@ import {
 } from "../environments/runtime";
 import type { SidebarThreadSummary } from "../types";
 import {
-  buildPhysicalToLogicalProjectKeyMap,
-  buildSidebarProjectSnapshots,
   type SidebarProjectGroupMember,
   type SidebarProjectSnapshot,
 } from "../sidebarProjectGrouping";
@@ -193,12 +192,16 @@ const SIDEBAR_SORT_LABELS: Record<SidebarProjectSortOrder, string> = {
 const SIDEBAR_THREAD_SORT_LABELS: Record<SidebarThreadSortOrder, string> = {
   updated_at: "Last user message",
   created_at: "Created at",
+  manual: "Manual",
 };
 const SIDEBAR_LIST_ANIMATION_OPTIONS = {
   duration: 180,
   easing: "ease-out",
 } as const;
 const EMPTY_THREAD_JUMP_LABELS = new Map<string, string>();
+const EMPTY_ORDERED_THREAD_KEYS: readonly string[] = [];
+const EMPTY_RENDERED_THREADS: readonly SidebarThreadSummary[] = [];
+const ALL_THREADS_LIST_KEY = "__all_threads__";
 const PROJECT_GROUPING_MODE_LABELS: Record<SidebarProjectGroupingMode, string> = {
   repository: "Group by repository",
   repository_path: "Group by repository path",
@@ -214,6 +217,24 @@ function formatProjectMemberActionLabel(
   }
 
   return member.environmentLabel ? `${member.environmentLabel} — ${member.cwd}` : member.cwd;
+}
+
+function formatProjectFilterSummary(input: {
+  selectedProjectCount: number;
+  totalProjectCount: number;
+  selectedProjectNames: readonly string[];
+}): string {
+  const { selectedProjectCount, selectedProjectNames, totalProjectCount } = input;
+  if (totalProjectCount === 0 || selectedProjectCount === 0) {
+    return "No Projects";
+  }
+  if (selectedProjectCount === totalProjectCount) {
+    return "All Projects";
+  }
+  if (selectedProjectCount === 1) {
+    return selectedProjectNames[0] ?? "1 Project";
+  }
+  return `${selectedProjectCount} Projects`;
 }
 
 function projectGroupingModeDescription(mode: SidebarProjectGroupingMode): string {
@@ -261,6 +282,19 @@ interface SidebarThreadRowProps {
   thread: SidebarThreadSummary;
   projectCwd: string | null;
   orderedProjectThreadKeys: readonly string[];
+  projectTintKey?: string | null;
+  showProjectLabel: boolean;
+  manualSorting?: boolean;
+  sortable?: {
+    setNodeRef: ReturnType<typeof useSortable>["setNodeRef"];
+    setActivatorNodeRef: ReturnType<typeof useSortable>["setActivatorNodeRef"];
+    attributes: ReturnType<typeof useSortable>["attributes"];
+    listeners: ReturnType<typeof useSortable>["listeners"];
+    transform: ReturnType<typeof useSortable>["transform"];
+    transition: ReturnType<typeof useSortable>["transition"];
+    isDragging: boolean;
+    isOver: boolean;
+  } | null;
   isActive: boolean;
   jumpLabel: string | null;
   appSettingsConfirmThreadArchive: boolean;
@@ -340,16 +374,27 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
   const threadEnvironmentLabel = isRemoteThread
     ? (remoteEnvLabel ?? remoteEnvSavedLabel ?? "Remote")
     : null;
-  // For grouped projects, the thread may belong to a different environment
-  // than the representative project.  Look up the thread's own project cwd
-  // so git status (and thus PR detection) queries the correct path.
-  const threadProjectCwd = useStore(
+  const threadProject = useStore(
     useMemo(
       () => (state: import("../store").AppState) =>
-        selectProjectByRef(state, scopeProjectRef(thread.environmentId, thread.projectId))?.cwd ??
-        null,
+        selectProjectByRef(state, scopeProjectRef(thread.environmentId, thread.projectId)) ?? null,
       [thread.environmentId, thread.projectId],
     ),
+  );
+  // For grouped projects, the thread may belong to a different environment
+  // than the representative project. Look up the thread's own project metadata
+  // so git status and tinting use the correct physical project.
+  const threadProjectCwd = threadProject?.cwd ?? null;
+  const threadProjectLabel = threadProject?.name ?? null;
+  const threadProjectTint = useMemo(
+    () =>
+      resolveSidebarProjectTint(
+        props.projectTintKey ??
+          (threadProject
+            ? derivePhysicalProjectKey(threadProject)
+            : scopedProjectKey(scopeProjectRef(thread.environmentId, thread.projectId))),
+      ),
+    [props.projectTintKey, thread.environmentId, thread.projectId, threadProject],
   );
   const gitCwd = thread.worktreePath ?? threadProjectCwd ?? props.projectCwd;
   const gitStatus = useGitStatus({
@@ -525,15 +570,27 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
     [attemptArchiveThread, threadRef],
   );
   const rowButtonRender = useMemo(() => <div role="button" tabIndex={0} />, []);
+  const sortableStyle =
+    props.manualSorting && props.sortable
+      ? {
+          transform: CSS.Translate.toString(props.sortable.transform),
+          transition: props.sortable.transition,
+        }
+      : undefined;
 
   return (
     <SidebarMenuSubItem
-      className="w-full"
+      ref={props.manualSorting ? props.sortable?.setNodeRef : undefined}
+      className={`w-full ${props.sortable?.isDragging ? "z-20 opacity-80" : ""} ${
+        props.sortable?.isOver && !props.sortable?.isDragging ? "ring-1 ring-primary/40" : ""
+      }`}
       data-thread-item
+      style={sortableStyle}
       onMouseLeave={handleMouseLeave}
       onBlurCapture={handleBlurCapture}
     >
       <SidebarMenuSubButton
+        ref={props.manualSorting ? props.sortable?.setActivatorNodeRef : undefined}
         render={rowButtonRender}
         size="sm"
         isActive={isActive}
@@ -541,7 +598,13 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
         className={`${resolveThreadRowClassName({
           isActive,
           isSelected,
-        })} relative isolate`}
+        })} relative isolate ${props.manualSorting ? "cursor-grab active:cursor-grabbing" : ""}`}
+        style={{
+          backgroundImage: `linear-gradient(${threadProjectTint.background}, ${threadProjectTint.background})`,
+          boxShadow: `inset 1px 0 0 ${threadProjectTint.border}`,
+        }}
+        {...(props.manualSorting ? props.sortable?.attributes : {})}
+        {...(props.manualSorting ? props.sortable?.listeners : {})}
         onClick={handleRowClick}
         onKeyDown={handleRowKeyDown}
         onContextMenu={handleRowContextMenu}
@@ -658,6 +721,24 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
             ) : null}
             <span className={threadMetaClassName}>
               <span className="inline-flex items-center gap-1">
+                {props.showProjectLabel && threadProjectLabel ? (
+                  <Tooltip>
+                    <TooltipTrigger
+                      render={
+                        <span
+                          className="max-w-28 truncate rounded-full border px-1.5 py-0.5 text-[10px] text-foreground/72"
+                          style={{
+                            backgroundImage: `linear-gradient(${threadProjectTint.badgeBackground}, ${threadProjectTint.badgeBackground})`,
+                            borderColor: threadProjectTint.border,
+                          }}
+                        >
+                          {threadProjectLabel}
+                        </span>
+                      }
+                    />
+                    <TooltipPopup side="top">{threadProjectLabel}</TooltipPopup>
+                  </Tooltip>
+                ) : null}
                 {isRemoteThread && (
                   <Tooltip>
                     <TooltipTrigger
@@ -709,6 +790,9 @@ interface SidebarProjectThreadListProps {
   hiddenThreadStatus: ThreadStatusPill | null;
   orderedProjectThreadKeys: readonly string[];
   renderedThreads: readonly SidebarThreadSummary[];
+  threadTintKeyByThreadKey?: ReadonlyMap<string, string>;
+  showProjectLabel?: boolean;
+  manualThreadSorting?: boolean;
   showEmptyThreadState: boolean;
   shouldShowThreadPanel: boolean;
   isThreadListExpanded: boolean;
@@ -757,8 +841,11 @@ const SidebarProjectThreadList = memo(function SidebarProjectThreadList(
     projectExpanded,
     hasOverflowingThreads,
     hiddenThreadStatus,
-    orderedProjectThreadKeys,
-    renderedThreads,
+    orderedProjectThreadKeys = EMPTY_ORDERED_THREAD_KEYS,
+    renderedThreads = EMPTY_RENDERED_THREADS,
+    threadTintKeyByThreadKey,
+    showProjectLabel = false,
+    manualThreadSorting = false,
     showEmptyThreadState,
     shouldShowThreadPanel,
     isThreadListExpanded,
@@ -808,12 +895,15 @@ const SidebarProjectThreadList = memo(function SidebarProjectThreadList(
       {shouldShowThreadPanel &&
         renderedThreads.map((thread) => {
           const threadKey = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
-          return (
+          const row = (sortable?: NonNullable<SidebarThreadRowProps["sortable"]>) => (
             <SidebarThreadRow
               key={threadKey}
               thread={thread}
               projectCwd={projectCwd}
               orderedProjectThreadKeys={orderedProjectThreadKeys}
+              projectTintKey={threadTintKeyByThreadKey?.get(threadKey) ?? null}
+              showProjectLabel={showProjectLabel}
+              manualSorting={manualThreadSorting}
               isActive={activeRouteThreadKey === threadKey}
               jumpLabel={threadJumpLabelByKey.get(threadKey) ?? null}
               appSettingsConfirmThreadArchive={appSettingsConfirmThreadArchive}
@@ -834,7 +924,16 @@ const SidebarProjectThreadList = memo(function SidebarProjectThreadList(
               cancelRename={cancelRename}
               attemptArchiveThread={attemptArchiveThread}
               openPrLink={openPrLink}
+              {...(sortable === undefined ? {} : { sortable })}
             />
+          );
+
+          return manualThreadSorting ? (
+            <SortableThreadItem key={threadKey} threadId={threadKey}>
+              {(sortable) => row(sortable)}
+            </SortableThreadItem>
+          ) : (
+            row()
           );
         })}
 
@@ -892,6 +991,7 @@ interface SidebarProjectItemProps {
   suppressProjectClickForContextMenuRef: React.RefObject<boolean>;
   isManualProjectSorting: boolean;
   dragHandleProps: SortableProjectHandleProps | null;
+  showProjectThreads?: boolean;
 }
 
 const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjectItemProps) {
@@ -912,6 +1012,7 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
     suppressProjectClickForContextMenuRef,
     isManualProjectSorting,
     dragHandleProps,
+    showProjectThreads = true,
   } = props;
   const threadSortOrder = useSettings<SidebarThreadSortOrder>(
     (settings) => settings.sidebarThreadSortOrder,
@@ -1202,6 +1303,9 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
         event.stopPropagation();
         return;
       }
+      if (!showProjectThreads) {
+        return;
+      }
       if (suppressProjectClickAfterDragRef.current) {
         suppressProjectClickAfterDragRef.current = false;
         event.preventDefault();
@@ -1218,6 +1322,7 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
       dragInProgressRef,
       project.projectKey,
       selectedThreadCount,
+      showProjectThreads,
       suppressProjectClickAfterDragRef,
       suppressProjectClickForContextMenuRef,
       toggleProject,
@@ -1231,9 +1336,12 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
       if (dragInProgressRef.current) {
         return;
       }
+      if (!showProjectThreads) {
+        return;
+      }
       toggleProject(project.projectKey);
     },
-    [dragInProgressRef, project.projectKey, toggleProject],
+    [dragInProgressRef, project.projectKey, showProjectThreads, toggleProject],
   );
 
   const handleProjectButtonPointerDownCapture = useCallback(
@@ -1950,7 +2058,11 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
           ref={isManualProjectSorting ? dragHandleProps?.setActivatorNodeRef : undefined}
           size="sm"
           className={`gap-2 px-2 py-1.5 text-left hover:bg-accent group-hover/project-header:bg-accent group-hover/project-header:text-sidebar-accent-foreground ${
-            isManualProjectSorting ? "cursor-grab active:cursor-grabbing" : "cursor-pointer"
+            isManualProjectSorting
+              ? "cursor-grab active:cursor-grabbing"
+              : showProjectThreads
+                ? "cursor-pointer"
+                : "cursor-default"
           }`}
           {...(isManualProjectSorting && dragHandleProps ? dragHandleProps.attributes : {})}
           {...(isManualProjectSorting && dragHandleProps ? dragHandleProps.listeners : {})}
@@ -1959,7 +2071,9 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
           onKeyDown={handleProjectButtonKeyDown}
           onContextMenu={handleProjectButtonContextMenu}
         >
-          {!projectExpanded && projectStatus ? (
+          {!showProjectThreads ? (
+            <FolderIcon className="-ml-0.5 size-3.5 shrink-0 text-muted-foreground/55" />
+          ) : !projectExpanded && projectStatus ? (
             <span
               aria-hidden="true"
               title={projectStatus.label}
@@ -2037,41 +2151,43 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
         </Tooltip>
       </div>
 
-      <SidebarProjectThreadList
-        projectKey={project.projectKey}
-        projectExpanded={projectExpanded}
-        hasOverflowingThreads={hasOverflowingThreads}
-        hiddenThreadStatus={hiddenThreadStatus}
-        orderedProjectThreadKeys={orderedProjectThreadKeys}
-        renderedThreads={renderedThreads}
-        showEmptyThreadState={showEmptyThreadState}
-        shouldShowThreadPanel={shouldShowThreadPanel}
-        isThreadListExpanded={isThreadListExpanded}
-        projectCwd={project.cwd}
-        activeRouteThreadKey={activeRouteThreadKey}
-        threadJumpLabelByKey={threadJumpLabelByKey}
-        appSettingsConfirmThreadArchive={appSettingsConfirmThreadArchive}
-        renamingThreadKey={renamingThreadKey}
-        renamingTitle={renamingTitle}
-        setRenamingTitle={setRenamingTitle}
-        renamingInputRef={renamingInputRef}
-        renamingCommittedRef={renamingCommittedRef}
-        confirmingArchiveThreadKey={confirmingArchiveThreadKey}
-        setConfirmingArchiveThreadKey={setConfirmingArchiveThreadKey}
-        confirmArchiveButtonRefs={confirmArchiveButtonRefs}
-        attachThreadListAutoAnimateRef={attachThreadListAutoAnimateRef}
-        handleThreadClick={handleThreadClick}
-        navigateToThread={navigateToThread}
-        handleMultiSelectContextMenu={handleMultiSelectContextMenu}
-        handleThreadContextMenu={handleThreadContextMenu}
-        clearSelection={clearSelection}
-        commitRename={commitRename}
-        cancelRename={cancelRename}
-        attemptArchiveThread={attemptArchiveThread}
-        openPrLink={openPrLink}
-        expandThreadListForProject={expandThreadListForProject}
-        collapseThreadListForProject={collapseThreadListForProject}
-      />
+      {showProjectThreads ? (
+        <SidebarProjectThreadList
+          projectKey={project.projectKey}
+          projectExpanded={projectExpanded}
+          hasOverflowingThreads={hasOverflowingThreads}
+          hiddenThreadStatus={hiddenThreadStatus}
+          orderedProjectThreadKeys={orderedProjectThreadKeys}
+          renderedThreads={renderedThreads}
+          showEmptyThreadState={showEmptyThreadState}
+          shouldShowThreadPanel={shouldShowThreadPanel}
+          isThreadListExpanded={isThreadListExpanded}
+          projectCwd={project.cwd}
+          activeRouteThreadKey={activeRouteThreadKey}
+          threadJumpLabelByKey={threadJumpLabelByKey}
+          appSettingsConfirmThreadArchive={appSettingsConfirmThreadArchive}
+          renamingThreadKey={renamingThreadKey}
+          renamingTitle={renamingTitle}
+          setRenamingTitle={setRenamingTitle}
+          renamingInputRef={renamingInputRef}
+          renamingCommittedRef={renamingCommittedRef}
+          confirmingArchiveThreadKey={confirmingArchiveThreadKey}
+          setConfirmingArchiveThreadKey={setConfirmingArchiveThreadKey}
+          confirmArchiveButtonRefs={confirmArchiveButtonRefs}
+          attachThreadListAutoAnimateRef={attachThreadListAutoAnimateRef}
+          handleThreadClick={handleThreadClick}
+          navigateToThread={navigateToThread}
+          handleMultiSelectContextMenu={handleMultiSelectContextMenu}
+          handleThreadContextMenu={handleThreadContextMenu}
+          clearSelection={clearSelection}
+          commitRename={commitRename}
+          cancelRename={cancelRename}
+          attemptArchiveThread={attemptArchiveThread}
+          openPrLink={openPrLink}
+          expandThreadListForProject={expandThreadListForProject}
+          collapseThreadListForProject={collapseThreadListForProject}
+        />
+      ) : null}
 
       <Dialog
         open={projectRenameTarget !== null}
@@ -2318,6 +2434,122 @@ function ProjectSortMenu({
   );
 }
 
+function ThreadSortMenu({
+  threadSortOrder,
+  onThreadSortOrderChange,
+}: {
+  threadSortOrder: SidebarThreadSortOrder;
+  onThreadSortOrderChange: (sortOrder: SidebarThreadSortOrder) => void;
+}) {
+  return (
+    <Menu>
+      <Tooltip>
+        <TooltipTrigger
+          render={
+            <MenuTrigger className="inline-flex size-5 cursor-pointer items-center justify-center rounded-md text-muted-foreground/60 transition-colors hover:bg-accent hover:text-foreground" />
+          }
+        >
+          <ArrowUpDownIcon className="size-3.5" />
+        </TooltipTrigger>
+        <TooltipPopup side="right">Sort threads</TooltipPopup>
+      </Tooltip>
+      <MenuPopup align="end" side="bottom" className="min-w-44">
+        <MenuGroup>
+          <div className="px-2 py-1 font-medium text-muted-foreground sm:text-xs">Sort threads</div>
+          <MenuRadioGroup
+            value={threadSortOrder}
+            onValueChange={(value) => {
+              onThreadSortOrderChange(value as SidebarThreadSortOrder);
+            }}
+          >
+            {(
+              Object.entries(SIDEBAR_THREAD_SORT_LABELS) as Array<[SidebarThreadSortOrder, string]>
+            ).map(([value, label]) => (
+              <MenuRadioItem key={value} value={value} className="min-h-7 py-1 sm:text-xs">
+                {label}
+              </MenuRadioItem>
+            ))}
+          </MenuRadioGroup>
+        </MenuGroup>
+      </MenuPopup>
+    </Menu>
+  );
+}
+
+function ProjectFilterMenu({
+  projectFilterSummary,
+  projectOptions,
+  selectedProjectKeySet,
+  allProjectsSelected,
+  onToggleAllProjects,
+  onToggleProject,
+}: {
+  projectFilterSummary: string;
+  projectOptions: readonly {
+    key: string;
+    label: string;
+    tintBorder: string;
+    tintBackground: string;
+  }[];
+  selectedProjectKeySet: ReadonlySet<string>;
+  allProjectsSelected: boolean;
+  onToggleAllProjects: () => void;
+  onToggleProject: (projectKey: string) => void;
+}) {
+  return (
+    <Menu>
+      <Tooltip>
+        <TooltipTrigger
+          render={
+            <MenuTrigger className="w-full cursor-pointer rounded-lg border border-input bg-background px-2 py-1.5 text-left text-xs text-muted-foreground/80 transition-colors hover:bg-accent hover:text-foreground" />
+          }
+        >
+          <span className="flex min-w-0 items-center gap-2">
+            <FolderIcon className="size-3.5 shrink-0 opacity-70" />
+            <span className="min-w-0 flex-1 truncate">{projectFilterSummary}</span>
+          </span>
+        </TooltipTrigger>
+        <TooltipPopup side="right">Filter threads by project</TooltipPopup>
+      </Tooltip>
+      <MenuPopup align="start" side="bottom" className="min-w-64">
+        <MenuGroup>
+          <MenuCheckboxItem
+            checked={allProjectsSelected}
+            className="sticky top-0 z-10 bg-popover"
+            onCheckedChange={onToggleAllProjects}
+          >
+            All Projects
+          </MenuCheckboxItem>
+        </MenuGroup>
+        <MenuSeparator />
+        <MenuGroup>
+          {projectOptions.map((project) => (
+            <MenuCheckboxItem
+              key={project.key}
+              checked={selectedProjectKeySet.has(project.key)}
+              onCheckedChange={() => {
+                onToggleProject(project.key);
+              }}
+            >
+              <span className="flex min-w-0 items-center gap-2">
+                <span
+                  aria-hidden="true"
+                  className="size-2.5 shrink-0 rounded-full border"
+                  style={{
+                    backgroundImage: `linear-gradient(${project.tintBackground}, ${project.tintBackground})`,
+                    borderColor: project.tintBorder,
+                  }}
+                />
+                <span className="min-w-0 truncate">{project.label}</span>
+              </span>
+            </MenuCheckboxItem>
+          ))}
+        </MenuGroup>
+      </MenuPopup>
+    </Menu>
+  );
+}
+
 function SortableProjectItem({
   projectId,
   disabled = false,
@@ -2353,6 +2585,45 @@ function SortableProjectItem({
       {children({ attributes, listeners, setActivatorNodeRef })}
     </li>
   );
+}
+
+function SortableThreadItem({
+  threadId,
+  children,
+}: {
+  threadId: string;
+  children: (input: {
+    setNodeRef: ReturnType<typeof useSortable>["setNodeRef"];
+    setActivatorNodeRef: ReturnType<typeof useSortable>["setActivatorNodeRef"];
+    attributes: ReturnType<typeof useSortable>["attributes"];
+    listeners: ReturnType<typeof useSortable>["listeners"];
+    transform: ReturnType<typeof useSortable>["transform"];
+    transition: ReturnType<typeof useSortable>["transition"];
+    isDragging: boolean;
+    isOver: boolean;
+  }) => React.ReactNode;
+}) {
+  const {
+    attributes,
+    listeners,
+    setActivatorNodeRef,
+    setNodeRef,
+    transform,
+    transition,
+    isDragging,
+    isOver,
+  } = useSortable({ id: threadId });
+
+  return children({
+    setNodeRef,
+    setActivatorNodeRef,
+    attributes,
+    listeners,
+    transform,
+    transition,
+    isDragging,
+    isOver,
+  });
 }
 
 const SidebarChromeHeader = memo(function SidebarChromeHeader({
@@ -2428,34 +2699,68 @@ interface SidebarProjectsContentProps {
   desktopUpdateButtonAction: "download" | "install" | "none";
   desktopUpdateButtonDisabled: boolean;
   handleDesktopUpdateButtonClick: () => void;
-  projectSortOrder: SidebarProjectSortOrder;
   threadSortOrder: SidebarThreadSortOrder;
-  projectGroupingMode: SidebarProjectGroupingMode;
   updateSettings: ReturnType<typeof useUpdateSettings>["updateSettings"];
   openAddProject: () => void;
-  isManualProjectSorting: boolean;
-  projectDnDSensors: ReturnType<typeof useSensors>;
-  projectCollisionDetection: CollisionDetection;
-  handleProjectDragStart: (event: DragStartEvent) => void;
-  handleProjectDragEnd: (event: DragEndEvent) => void;
-  handleProjectDragCancel: (event: DragCancelEvent) => void;
-  handleNewThread: ReturnType<typeof useNewThreadHandler>["handleNewThread"];
-  archiveThread: ReturnType<typeof useThreadActions>["archiveThread"];
-  deleteThread: ReturnType<typeof useThreadActions>["deleteThread"];
-  sortedProjects: readonly SidebarProjectSnapshot[];
-  expandedThreadListsByProject: ReadonlySet<string>;
-  activeRouteProjectKey: string | null;
+  projectFilterSummary: string;
+  projectFilterOptions: readonly {
+    key: string;
+    label: string;
+    tintBorder: string;
+    tintBackground: string;
+  }[];
+  selectedProjectKeySet: ReadonlySet<string>;
+  allProjectsSelected: boolean;
+  handleToggleAllProjects: () => void;
+  handleToggleProjectFilter: (projectKey: string) => void;
+  flatThreadListExpanded: boolean;
+  flatHasOverflowingThreads: boolean;
+  flatHiddenThreadStatus: ThreadStatusPill | null;
+  flatOrderedThreadKeys: readonly string[];
+  flatRenderedThreads: readonly SidebarThreadSummary[];
+  flatThreadTintKeyByThreadKey: ReadonlyMap<string, string>;
+  flatThreadCount: number;
+  handleFlatThreadClick: (
+    event: React.MouseEvent,
+    threadRef: ScopedThreadRef,
+    orderedProjectThreadKeys: readonly string[],
+  ) => void;
+  handleFlatMultiSelectContextMenu: (position: { x: number; y: number }) => Promise<void>;
+  handleFlatThreadContextMenu: (
+    threadRef: ScopedThreadRef,
+    position: { x: number; y: number },
+  ) => Promise<void>;
+  commitFlatThreadRename: (
+    threadRef: ScopedThreadRef,
+    newTitle: string,
+    originalTitle: string,
+  ) => Promise<void>;
+  cancelFlatThreadRename: () => void;
+  attemptFlatArchiveThread: (threadRef: ScopedThreadRef) => Promise<void>;
+  clearThreadSelection: () => void;
+  navigateToThread: (threadRef: ScopedThreadRef) => void;
+  renamingThreadKey: string | null;
+  renamingTitle: string;
+  setRenamingTitle: (title: string) => void;
+  renamingInputRef: React.RefObject<HTMLInputElement | null>;
+  renamingCommittedRef: React.RefObject<boolean>;
+  confirmingArchiveThreadKey: string | null;
+  setConfirmingArchiveThreadKey: React.Dispatch<React.SetStateAction<string | null>>;
+  confirmArchiveButtonRefs: React.RefObject<Map<string, HTMLButtonElement>>;
+  appSettingsConfirmThreadArchive: boolean;
+  openPrLink: (event: React.MouseEvent<HTMLElement>, prUrl: string) => void;
+  manualThreadSorting: boolean;
+  threadDnDSensors: ReturnType<typeof useSensors>;
+  threadCollisionDetection: CollisionDetection;
+  handleThreadDragStart: (event: DragStartEvent) => void;
+  handleThreadDragEnd: (event: DragEndEvent) => void;
+  handleThreadDragCancel: (event: DragCancelEvent) => void;
   routeThreadKey: string | null;
-  newThreadShortcutLabel: string | null;
   commandPaletteShortcutLabel: string | null;
   threadJumpLabelByKey: ReadonlyMap<string, string>;
   attachThreadListAutoAnimateRef: (node: HTMLElement | null) => void;
   expandThreadListForProject: (projectKey: string) => void;
   collapseThreadListForProject: (projectKey: string) => void;
-  dragInProgressRef: React.RefObject<boolean>;
-  suppressProjectClickAfterDragRef: React.RefObject<boolean>;
-  suppressProjectClickForContextMenuRef: React.RefObject<boolean>;
-  attachProjectListAutoAnimateRef: (node: HTMLElement | null) => void;
   projectsLength: number;
 }
 
@@ -2468,52 +2773,58 @@ const SidebarProjectsContent = memo(function SidebarProjectsContent(
     desktopUpdateButtonAction,
     desktopUpdateButtonDisabled,
     handleDesktopUpdateButtonClick,
-    projectSortOrder,
     threadSortOrder,
-    projectGroupingMode,
     updateSettings,
     openAddProject,
-    isManualProjectSorting,
-    projectDnDSensors,
-    projectCollisionDetection,
-    handleProjectDragStart,
-    handleProjectDragEnd,
-    handleProjectDragCancel,
-    handleNewThread,
-    archiveThread,
-    deleteThread,
-    sortedProjects,
-    expandedThreadListsByProject,
-    activeRouteProjectKey,
+    projectFilterSummary,
+    projectFilterOptions,
+    selectedProjectKeySet,
+    allProjectsSelected,
+    handleToggleAllProjects,
+    handleToggleProjectFilter,
+    flatThreadListExpanded,
+    flatHasOverflowingThreads,
+    flatHiddenThreadStatus,
+    flatOrderedThreadKeys,
+    flatRenderedThreads,
+    flatThreadTintKeyByThreadKey,
+    flatThreadCount,
+    handleFlatThreadClick,
+    handleFlatMultiSelectContextMenu,
+    handleFlatThreadContextMenu,
+    commitFlatThreadRename,
+    cancelFlatThreadRename,
+    attemptFlatArchiveThread,
+    clearThreadSelection,
+    navigateToThread,
+    renamingThreadKey,
+    renamingTitle,
+    setRenamingTitle,
+    renamingInputRef,
+    renamingCommittedRef,
+    confirmingArchiveThreadKey,
+    setConfirmingArchiveThreadKey,
+    confirmArchiveButtonRefs,
+    appSettingsConfirmThreadArchive,
+    openPrLink,
+    manualThreadSorting,
+    threadDnDSensors,
+    threadCollisionDetection,
+    handleThreadDragStart,
+    handleThreadDragEnd,
+    handleThreadDragCancel,
     routeThreadKey,
-    newThreadShortcutLabel,
     commandPaletteShortcutLabel,
     threadJumpLabelByKey,
     attachThreadListAutoAnimateRef,
     expandThreadListForProject,
     collapseThreadListForProject,
-    dragInProgressRef,
-    suppressProjectClickAfterDragRef,
-    suppressProjectClickForContextMenuRef,
-    attachProjectListAutoAnimateRef,
     projectsLength,
   } = props;
 
-  const handleProjectSortOrderChange = useCallback(
-    (sortOrder: SidebarProjectSortOrder) => {
-      updateSettings({ sidebarProjectSortOrder: sortOrder });
-    },
-    [updateSettings],
-  );
   const handleThreadSortOrderChange = useCallback(
     (sortOrder: SidebarThreadSortOrder) => {
       updateSettings({ sidebarThreadSortOrder: sortOrder });
-    },
-    [updateSettings],
-  );
-  const handleProjectGroupingModeChange = useCallback(
-    (groupingMode: SidebarProjectGroupingMode) => {
-      updateSettings({ sidebarProjectGroupingMode: groupingMode });
     },
     [updateSettings],
   );
@@ -2543,6 +2854,34 @@ const SidebarProjectsContent = memo(function SidebarProjectsContent(
           </SidebarMenuItem>
         </SidebarMenu>
       </SidebarGroup>
+      <SidebarGroup className="px-2 pt-0 pb-1">
+        <div className="flex items-center gap-2 px-1">
+          <ProjectFilterMenu
+            projectFilterSummary={projectFilterSummary}
+            projectOptions={projectFilterOptions}
+            selectedProjectKeySet={selectedProjectKeySet}
+            allProjectsSelected={allProjectsSelected}
+            onToggleAllProjects={handleToggleAllProjects}
+            onToggleProject={handleToggleProjectFilter}
+          />
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <button
+                  type="button"
+                  aria-label="Add project"
+                  data-testid="sidebar-add-project-trigger"
+                  className="inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-lg border border-input bg-background text-muted-foreground/70 transition-colors hover:bg-accent hover:text-foreground"
+                  onClick={openAddProject}
+                />
+              }
+            >
+              <PlusIcon className="size-3.5" />
+            </TooltipTrigger>
+            <TooltipPopup side="right">Add project</TooltipPopup>
+          </Tooltip>
+        </div>
+      </SidebarGroup>
       {showArm64IntelBuildWarning && arm64IntelBuildWarningDescription ? (
         <SidebarGroup className="px-2 pt-2 pb-0">
           <Alert variant="warning" className="rounded-2xl border-warning/40 bg-warning/8">
@@ -2569,115 +2908,114 @@ const SidebarProjectsContent = memo(function SidebarProjectsContent(
       <SidebarGroup className="px-2 py-2">
         <div className="mb-1 flex items-center justify-between pl-2 pr-1.5">
           <span className="text-[10px] font-medium uppercase tracking-wider text-muted-foreground/60">
-            Projects
+            Threads
           </span>
           <div className="flex items-center gap-1">
-            <ProjectSortMenu
-              projectSortOrder={projectSortOrder}
+            <ThreadSortMenu
               threadSortOrder={threadSortOrder}
-              projectGroupingMode={projectGroupingMode}
-              onProjectSortOrderChange={handleProjectSortOrderChange}
               onThreadSortOrderChange={handleThreadSortOrderChange}
-              onProjectGroupingModeChange={handleProjectGroupingModeChange}
             />
-            <Tooltip>
-              <TooltipTrigger
-                render={
-                  <button
-                    type="button"
-                    aria-label="Add project"
-                    data-testid="sidebar-add-project-trigger"
-                    className="inline-flex size-5 cursor-pointer items-center justify-center rounded-md text-muted-foreground/60 transition-colors hover:bg-accent hover:text-foreground"
-                    onClick={openAddProject}
-                  />
-                }
-              >
-                <PlusIcon className="size-3.5" />
-              </TooltipTrigger>
-              <TooltipPopup side="right">Add project</TooltipPopup>
-            </Tooltip>
           </div>
         </div>
 
-        {isManualProjectSorting ? (
+        {manualThreadSorting ? (
           <DndContext
-            sensors={projectDnDSensors}
-            collisionDetection={projectCollisionDetection}
+            sensors={threadDnDSensors}
+            collisionDetection={threadCollisionDetection}
             modifiers={[restrictToVerticalAxis, restrictToFirstScrollableAncestor]}
-            onDragStart={handleProjectDragStart}
-            onDragEnd={handleProjectDragEnd}
-            onDragCancel={handleProjectDragCancel}
+            onDragStart={handleThreadDragStart}
+            onDragEnd={handleThreadDragEnd}
+            onDragCancel={handleThreadDragCancel}
           >
-            <SidebarMenu>
-              <SortableContext
-                items={sortedProjects.map((project) => project.projectKey)}
-                strategy={verticalListSortingStrategy}
-              >
-                {sortedProjects.map((project) => (
-                  <SortableProjectItem key={project.projectKey} projectId={project.projectKey}>
-                    {(dragHandleProps) => (
-                      <SidebarProjectItem
-                        project={project}
-                        isThreadListExpanded={expandedThreadListsByProject.has(project.projectKey)}
-                        activeRouteThreadKey={
-                          activeRouteProjectKey === project.projectKey ? routeThreadKey : null
-                        }
-                        newThreadShortcutLabel={newThreadShortcutLabel}
-                        handleNewThread={handleNewThread}
-                        archiveThread={archiveThread}
-                        deleteThread={deleteThread}
-                        threadJumpLabelByKey={threadJumpLabelByKey}
-                        attachThreadListAutoAnimateRef={attachThreadListAutoAnimateRef}
-                        expandThreadListForProject={expandThreadListForProject}
-                        collapseThreadListForProject={collapseThreadListForProject}
-                        dragInProgressRef={dragInProgressRef}
-                        suppressProjectClickAfterDragRef={suppressProjectClickAfterDragRef}
-                        suppressProjectClickForContextMenuRef={
-                          suppressProjectClickForContextMenuRef
-                        }
-                        isManualProjectSorting={isManualProjectSorting}
-                        dragHandleProps={dragHandleProps}
-                      />
-                    )}
-                  </SortableProjectItem>
-                ))}
-              </SortableContext>
-            </SidebarMenu>
-          </DndContext>
-        ) : (
-          <SidebarMenu ref={attachProjectListAutoAnimateRef}>
-            {sortedProjects.map((project) => (
-              <SidebarProjectListRow
-                key={project.projectKey}
-                project={project}
-                isThreadListExpanded={expandedThreadListsByProject.has(project.projectKey)}
-                activeRouteThreadKey={
-                  activeRouteProjectKey === project.projectKey ? routeThreadKey : null
-                }
-                newThreadShortcutLabel={newThreadShortcutLabel}
-                handleNewThread={handleNewThread}
-                archiveThread={archiveThread}
-                deleteThread={deleteThread}
+            <SortableContext
+              items={flatRenderedThreads.map((thread) =>
+                scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)),
+              )}
+              strategy={verticalListSortingStrategy}
+            >
+              <SidebarProjectThreadList
+                projectKey={ALL_THREADS_LIST_KEY}
+                projectExpanded
+                hasOverflowingThreads={flatHasOverflowingThreads}
+                hiddenThreadStatus={flatHiddenThreadStatus}
+                orderedProjectThreadKeys={flatOrderedThreadKeys}
+                renderedThreads={flatRenderedThreads}
+                threadTintKeyByThreadKey={flatThreadTintKeyByThreadKey}
+                showProjectLabel
+                manualThreadSorting
+                showEmptyThreadState={flatThreadCount === 0}
+                shouldShowThreadPanel
+                isThreadListExpanded={flatThreadListExpanded}
+                projectCwd=""
+                activeRouteThreadKey={routeThreadKey}
                 threadJumpLabelByKey={threadJumpLabelByKey}
+                appSettingsConfirmThreadArchive={appSettingsConfirmThreadArchive}
+                renamingThreadKey={renamingThreadKey}
+                renamingTitle={renamingTitle}
+                setRenamingTitle={setRenamingTitle}
+                renamingInputRef={renamingInputRef}
+                renamingCommittedRef={renamingCommittedRef}
+                confirmingArchiveThreadKey={confirmingArchiveThreadKey}
+                setConfirmingArchiveThreadKey={setConfirmingArchiveThreadKey}
+                confirmArchiveButtonRefs={confirmArchiveButtonRefs}
                 attachThreadListAutoAnimateRef={attachThreadListAutoAnimateRef}
+                handleThreadClick={handleFlatThreadClick}
+                navigateToThread={navigateToThread}
+                handleMultiSelectContextMenu={handleFlatMultiSelectContextMenu}
+                handleThreadContextMenu={handleFlatThreadContextMenu}
+                clearSelection={clearThreadSelection}
+                commitRename={commitFlatThreadRename}
+                cancelRename={cancelFlatThreadRename}
+                attemptArchiveThread={attemptFlatArchiveThread}
+                openPrLink={openPrLink}
                 expandThreadListForProject={expandThreadListForProject}
                 collapseThreadListForProject={collapseThreadListForProject}
-                dragInProgressRef={dragInProgressRef}
-                suppressProjectClickAfterDragRef={suppressProjectClickAfterDragRef}
-                suppressProjectClickForContextMenuRef={suppressProjectClickForContextMenuRef}
-                isManualProjectSorting={isManualProjectSorting}
-                dragHandleProps={null}
               />
-            ))}
-          </SidebarMenu>
-        )}
-
-        {projectsLength === 0 && (
-          <div className="px-2 pt-4 text-center text-xs text-muted-foreground/60">
-            No projects yet
-          </div>
+            </SortableContext>
+          </DndContext>
+        ) : (
+          <SidebarProjectThreadList
+            projectKey={ALL_THREADS_LIST_KEY}
+            projectExpanded
+            hasOverflowingThreads={flatHasOverflowingThreads}
+            hiddenThreadStatus={flatHiddenThreadStatus}
+            orderedProjectThreadKeys={flatOrderedThreadKeys}
+            renderedThreads={flatRenderedThreads}
+            threadTintKeyByThreadKey={flatThreadTintKeyByThreadKey}
+            showProjectLabel
+            showEmptyThreadState={flatThreadCount === 0}
+            shouldShowThreadPanel
+            isThreadListExpanded={flatThreadListExpanded}
+            projectCwd=""
+            activeRouteThreadKey={routeThreadKey}
+            threadJumpLabelByKey={threadJumpLabelByKey}
+            appSettingsConfirmThreadArchive={appSettingsConfirmThreadArchive}
+            renamingThreadKey={renamingThreadKey}
+            renamingTitle={renamingTitle}
+            setRenamingTitle={setRenamingTitle}
+            renamingInputRef={renamingInputRef}
+            renamingCommittedRef={renamingCommittedRef}
+            confirmingArchiveThreadKey={confirmingArchiveThreadKey}
+            setConfirmingArchiveThreadKey={setConfirmingArchiveThreadKey}
+            confirmArchiveButtonRefs={confirmArchiveButtonRefs}
+            attachThreadListAutoAnimateRef={attachThreadListAutoAnimateRef}
+            handleThreadClick={handleFlatThreadClick}
+            navigateToThread={navigateToThread}
+            handleMultiSelectContextMenu={handleFlatMultiSelectContextMenu}
+            handleThreadContextMenu={handleFlatThreadContextMenu}
+            clearSelection={clearThreadSelection}
+            commitRename={commitFlatThreadRename}
+            cancelRename={cancelFlatThreadRename}
+            attemptArchiveThread={attemptFlatArchiveThread}
+            openPrLink={openPrLink}
+            expandThreadListForProject={expandThreadListForProject}
+            collapseThreadListForProject={collapseThreadListForProject}
+          />
         )}
       </SidebarGroup>
+      {projectsLength === 0 ? (
+        <div className="px-4 pt-1 pb-3 text-xs text-muted-foreground/60">No projects yet</div>
+      ) : null}
     </SidebarContent>
   );
 });
@@ -2685,21 +3023,14 @@ const SidebarProjectsContent = memo(function SidebarProjectsContent(
 export default function Sidebar() {
   const projects = useStore(useShallow(selectProjectsAcrossEnvironments));
   const sidebarThreads = useStore(useShallow(selectSidebarThreadsAcrossEnvironments));
-  const projectExpandedById = useUiStateStore((store) => store.projectExpandedById);
   const projectOrder = useUiStateStore((store) => store.projectOrder);
-  const reorderProjects = useUiStateStore((store) => store.reorderProjects);
+  const threadOrder = useUiStateStore((store) => store.threadOrder);
+  const reorderThreads = useUiStateStore((store) => store.reorderThreads);
   const navigate = useNavigate();
   const pathname = useLocation({ select: (loc) => loc.pathname });
   const isOnSettings = pathname.startsWith("/settings");
   const sidebarThreadSortOrder = useSettings((s) => s.sidebarThreadSortOrder);
-  const sidebarProjectSortOrder = useSettings((s) => s.sidebarProjectSortOrder);
-  const sidebarProjectGroupingMode = useSettings((s) => s.sidebarProjectGroupingMode);
-  const projectGroupingSettings = useSettings((settings) => ({
-    sidebarProjectGroupingMode: settings.sidebarProjectGroupingMode,
-    sidebarProjectGroupingOverrides: settings.sidebarProjectGroupingOverrides,
-  }));
   const { updateSettings } = useUpdateSettings();
-  const { handleNewThread } = useNewThreadHandler();
   const { archiveThread, deleteThread } = useThreadActions();
   const routeThreadRef = useParams({
     strict: false,
@@ -2711,20 +3042,74 @@ export default function Sidebar() {
   const [expandedThreadListsByProject, setExpandedThreadListsByProject] = useState<
     ReadonlySet<string>
   >(() => new Set());
+  const [selectedProjectFilterKeys, setSelectedProjectFilterKeys] =
+    useState<ReadonlySet<string> | null>(null);
   const { showThreadJumpHints, updateThreadJumpHintsVisibility } = useThreadJumpHintVisibility();
-  const dragInProgressRef = useRef(false);
-  const suppressProjectClickAfterDragRef = useRef(false);
-  const suppressProjectClickForContextMenuRef = useRef(false);
   const [desktopUpdateState, setDesktopUpdateState] = useState<DesktopUpdateState | null>(null);
   const selectedThreadCount = useThreadSelectionStore((s) => s.selectedThreadKeys.size);
   const clearSelection = useThreadSelectionStore((s) => s.clearSelection);
   const setSelectionAnchor = useThreadSelectionStore((s) => s.setAnchor);
+  const toggleThreadSelection = useThreadSelectionStore((s) => s.toggleThread);
+  const rangeSelectTo = useThreadSelectionStore((s) => s.rangeSelectTo);
+  const removeFromSelection = useThreadSelectionStore((s) => s.removeFromSelection);
+  const markThreadUnread = useUiStateStore((state) => state.markThreadUnread);
+  const appSettingsConfirmThreadDelete = useSettings<boolean>(
+    (settings) => settings.confirmThreadDelete,
+  );
+  const appSettingsConfirmThreadArchive = useSettings<boolean>(
+    (settings) => settings.confirmThreadArchive,
+  );
+  const [renamingThreadKey, setRenamingThreadKey] = useState<string | null>(null);
+  const [renamingTitle, setRenamingTitle] = useState("");
+  const [confirmingArchiveThreadKey, setConfirmingArchiveThreadKey] = useState<string | null>(null);
+  const renamingCommittedRef = useRef(false);
+  const renamingInputRef = useRef<HTMLInputElement | null>(null);
+  const confirmArchiveButtonRefs = useRef(new Map<string, HTMLButtonElement>());
   const platform = navigator.platform;
   const shortcutModifiers = useShortcutModifierState();
   const modelPickerOpen = useModelPickerOpen();
-  const primaryEnvironmentId = usePrimaryEnvironmentId();
   const savedEnvironmentRegistry = useSavedEnvironmentRegistryStore((s) => s.byId);
   const savedEnvironmentRuntimeById = useSavedEnvironmentRuntimeStore((s) => s.byId);
+  const { copyToClipboard: copyThreadIdToClipboard } = useCopyToClipboard<{
+    threadId: ThreadId;
+  }>({
+    onCopy: (ctx) => {
+      toastManager.add({
+        type: "success",
+        title: "Thread ID copied",
+        description: ctx.threadId,
+      });
+    },
+    onError: (error) => {
+      toastManager.add(
+        stackedThreadToast({
+          type: "error",
+          title: "Failed to copy thread ID",
+          description: error instanceof Error ? error.message : "An error occurred.",
+        }),
+      );
+    },
+  });
+  const { copyToClipboard: copyPathToClipboard } = useCopyToClipboard<{
+    path: string;
+  }>({
+    onCopy: (ctx) => {
+      toastManager.add({
+        type: "success",
+        title: "Path copied",
+        description: ctx.path,
+      });
+    },
+    onError: (error) => {
+      toastManager.add(
+        stackedThreadToast({
+          type: "error",
+          title: "Failed to copy path",
+          description: error instanceof Error ? error.message : "An error occurred.",
+        }),
+      );
+    },
+  });
   const orderedProjects = useMemo(() => {
     return orderItemsByPreferredIds({
       items: projects,
@@ -2732,16 +3117,6 @@ export default function Sidebar() {
       getId: getProjectOrderKey,
     });
   }, [projectOrder, projects]);
-
-  // Build a mapping from physical project key → logical project key for
-  // cross-environment grouping.  Projects that share a repositoryIdentity
-  // canonicalKey are treated as one logical project in the sidebar.
-  const physicalToLogicalKey = useMemo(() => {
-    return buildPhysicalToLogicalProjectKeyMap({
-      projects: orderedProjects,
-      settings: projectGroupingSettings,
-    });
-  }, [orderedProjects, projectGroupingSettings]);
   const projectPhysicalKeyByScopedRef = useMemo(
     () =>
       new Map(
@@ -2752,29 +3127,56 @@ export default function Sidebar() {
       ),
     [orderedProjects],
   );
+  const projectFilterOptions = useMemo(() => {
+    const nameCounts = new Map<string, number>();
+    for (const project of orderedProjects) {
+      nameCounts.set(project.name, (nameCounts.get(project.name) ?? 0) + 1);
+    }
 
-  const sidebarProjects = useMemo<SidebarProjectSnapshot[]>(() => {
-    return buildSidebarProjectSnapshots({
-      projects: orderedProjects,
-      settings: projectGroupingSettings,
-      primaryEnvironmentId,
-      resolveEnvironmentLabel: (environmentId) => {
-        const rt = savedEnvironmentRuntimeById[environmentId];
-        const saved = savedEnvironmentRegistry[environmentId];
-        return rt?.descriptor?.label ?? saved?.label ?? null;
-      },
+    return orderedProjects.map((project) => {
+      const environmentLabel =
+        savedEnvironmentRuntimeById[project.environmentId]?.descriptor?.label ??
+        savedEnvironmentRegistry[project.environmentId]?.label ??
+        null;
+      const physicalKey = derivePhysicalProjectKey(project);
+      const tint = resolveSidebarProjectTint(physicalKey);
+      const needsEnvironmentLabel = (nameCounts.get(project.name) ?? 0) > 1 && environmentLabel;
+      return {
+        key: physicalKey,
+        label: needsEnvironmentLabel ? `${project.name} (${environmentLabel})` : project.name,
+        tintBorder: tint.border,
+        tintBackground: tint.badgeBackground,
+      };
     });
-  }, [
-    orderedProjects,
-    projectGroupingSettings,
-    primaryEnvironmentId,
-    savedEnvironmentRegistry,
-    savedEnvironmentRuntimeById,
-  ]);
-
-  const sidebarProjectByKey = useMemo(
-    () => new Map(sidebarProjects.map((project) => [project.projectKey, project] as const)),
-    [sidebarProjects],
+  }, [orderedProjects, savedEnvironmentRegistry, savedEnvironmentRuntimeById]);
+  const allProjectFilterKeys = useMemo(
+    () => new Set(projectFilterOptions.map((project) => project.key)),
+    [projectFilterOptions],
+  );
+  const effectiveSelectedProjectKeySet = useMemo(() => {
+    return selectedProjectFilterKeys ?? allProjectFilterKeys;
+  }, [allProjectFilterKeys, selectedProjectFilterKeys]);
+  const allProjectsSelected = selectedProjectFilterKeys === null;
+  const projectFilterSummary = useMemo(
+    () =>
+      formatProjectFilterSummary({
+        selectedProjectCount: effectiveSelectedProjectKeySet.size,
+        totalProjectCount: projectFilterOptions.length,
+        selectedProjectNames: projectFilterOptions
+          .filter((project) => effectiveSelectedProjectKeySet.has(project.key))
+          .map((project) => project.label),
+      }),
+    [effectiveSelectedProjectKeySet, projectFilterOptions],
+  );
+  const projectByScopedKey = useMemo(
+    () =>
+      new Map(
+        orderedProjects.map((project) => [
+          scopedProjectKey(scopeProjectRef(project.environmentId, project.id)),
+          project,
+        ]),
+      ),
+    [orderedProjects],
   );
   const sidebarThreadByKey = useMemo(
     () =>
@@ -2786,40 +3188,9 @@ export default function Sidebar() {
       ),
     [sidebarThreads],
   );
-  // Resolve the active route's project key to a logical key so it matches the
-  // sidebar's grouped project entries.
-  const activeRouteProjectKey = useMemo(() => {
-    if (!routeThreadKey) {
-      return null;
-    }
-    const activeThread = sidebarThreadByKey.get(routeThreadKey);
-    if (!activeThread) return null;
-    const physicalKey =
-      projectPhysicalKeyByScopedRef.get(
-        scopedProjectKey(scopeProjectRef(activeThread.environmentId, activeThread.projectId)),
-      ) ?? scopedProjectKey(scopeProjectRef(activeThread.environmentId, activeThread.projectId));
-    return physicalToLogicalKey.get(physicalKey) ?? physicalKey;
-  }, [routeThreadKey, sidebarThreadByKey, physicalToLogicalKey, projectPhysicalKeyByScopedRef]);
+  const sidebarThreadByKeyRef = useRef(sidebarThreadByKey);
+  sidebarThreadByKeyRef.current = sidebarThreadByKey;
 
-  // Group threads by logical project key so all threads from grouped projects
-  // are displayed together.
-  const threadsByProjectKey = useMemo(() => {
-    const next = new Map<string, SidebarThreadSummary[]>();
-    for (const thread of sidebarThreads) {
-      const physicalKey =
-        projectPhysicalKeyByScopedRef.get(
-          scopedProjectKey(scopeProjectRef(thread.environmentId, thread.projectId)),
-        ) ?? scopedProjectKey(scopeProjectRef(thread.environmentId, thread.projectId));
-      const logicalKey = physicalToLogicalKey.get(physicalKey) ?? physicalKey;
-      const existing = next.get(logicalKey);
-      if (existing) {
-        existing.push(thread);
-      } else {
-        next.set(logicalKey, [thread]);
-      }
-    }
-    return next;
-  }, [sidebarThreads, physicalToLogicalKey, projectPhysicalKeyByScopedRef]);
   const getCurrentSidebarShortcutContext = useCallback(
     () => ({
       terminalFocus: isTerminalFocused(),
@@ -2843,9 +3214,29 @@ export default function Sidebar() {
     }),
     [platform],
   );
-  const newThreadShortcutLabel =
-    shortcutLabelForCommand(keybindings, "chat.newLocal", newThreadShortcutLabelOptions) ??
-    shortcutLabelForCommand(keybindings, "chat.new", newThreadShortcutLabelOptions);
+  const openPrLink = useCallback((event: React.MouseEvent<HTMLElement>, prUrl: string) => {
+    event.preventDefault();
+    event.stopPropagation();
+
+    const api = readLocalApi();
+    if (!api) {
+      toastManager.add({
+        type: "error",
+        title: "Link opening is unavailable.",
+      });
+      return;
+    }
+
+    void api.shell.openExternal(prUrl).catch((error) => {
+      toastManager.add(
+        stackedThreadToast({
+          type: "error",
+          title: "Unable to open PR link",
+          description: error instanceof Error ? error.message : "An error occurred.",
+        }),
+      );
+    });
+  }, []);
 
   const navigateToThread = useCallback(
     (threadRef: ScopedThreadRef) => {
@@ -2860,13 +3251,285 @@ export default function Sidebar() {
     },
     [clearSelection, navigate, setSelectionAnchor],
   );
+  const handleToggleAllProjects = useCallback(() => {
+    setSelectedProjectFilterKeys((current) => (current === null ? new Set() : null));
+  }, []);
+  const handleToggleProjectFilter = useCallback(
+    (projectKey: string) => {
+      setSelectedProjectFilterKeys((current) => {
+        if (current === null) {
+          const next = new Set(allProjectFilterKeys);
+          next.delete(projectKey);
+          return next;
+        }
+        const next = new Set(current);
+        if (next.has(projectKey)) {
+          next.delete(projectKey);
+        } else {
+          next.add(projectKey);
+        }
+        if (next.size === allProjectFilterKeys.size) {
+          return null;
+        }
+        return next;
+      });
+    },
+    [allProjectFilterKeys],
+  );
+  useEffect(() => {
+    setSelectedProjectFilterKeys((current) => {
+      if (current === null) {
+        return current;
+      }
+      const next = new Set(
+        [...current].filter((projectKey) => allProjectFilterKeys.has(projectKey)),
+      );
+      if (next.size === allProjectFilterKeys.size) {
+        return null;
+      }
+      return next.size === current.size ? current : next;
+    });
+  }, [allProjectFilterKeys]);
+  const commitFlatThreadRename = useCallback(
+    async (threadRef: ScopedThreadRef, newTitle: string, originalTitle: string) => {
+      const threadKey = scopedThreadKey(threadRef);
+      const finishRename = () => {
+        setRenamingThreadKey((current) => {
+          if (current !== threadKey) return current;
+          renamingInputRef.current = null;
+          return null;
+        });
+      };
 
-  const projectDnDSensors = useSensors(
+      const trimmed = newTitle.trim();
+      if (trimmed.length === 0) {
+        toastManager.add({
+          type: "warning",
+          title: "Thread title cannot be empty",
+        });
+        finishRename();
+        return;
+      }
+      if (trimmed === originalTitle) {
+        finishRename();
+        return;
+      }
+      const api = readEnvironmentApi(threadRef.environmentId);
+      if (!api) {
+        finishRename();
+        return;
+      }
+      try {
+        await api.orchestration.dispatchCommand({
+          type: "thread.meta.update",
+          commandId: newCommandId(),
+          threadId: threadRef.threadId,
+          title: trimmed,
+        });
+      } catch (error) {
+        toastManager.add(
+          stackedThreadToast({
+            type: "error",
+            title: "Failed to rename thread",
+            description: error instanceof Error ? error.message : "An error occurred.",
+          }),
+        );
+      }
+      finishRename();
+    },
+    [],
+  );
+  const cancelFlatThreadRename = useCallback(() => {
+    setRenamingThreadKey(null);
+    renamingInputRef.current = null;
+  }, []);
+  const attemptFlatArchiveThread = useCallback(
+    async (threadRef: ScopedThreadRef) => {
+      try {
+        await archiveThread(threadRef);
+      } catch (error) {
+        toastManager.add(
+          stackedThreadToast({
+            type: "error",
+            title: "Failed to archive thread",
+            description: error instanceof Error ? error.message : "An error occurred.",
+          }),
+        );
+      }
+    },
+    [archiveThread],
+  );
+  const handleFlatThreadClick = useCallback(
+    (
+      event: React.MouseEvent,
+      threadRef: ScopedThreadRef,
+      orderedProjectThreadKeys: readonly string[],
+    ) => {
+      const isMac = isMacPlatform(navigator.platform);
+      const isModClick = isMac ? event.metaKey : event.ctrlKey;
+      const isShiftClick = event.shiftKey;
+      const threadKey = scopedThreadKey(threadRef);
+      const currentSelectionCount = useThreadSelectionStore.getState().selectedThreadKeys.size;
+
+      if (isModClick) {
+        event.preventDefault();
+        toggleThreadSelection(threadKey);
+        return;
+      }
+
+      if (isShiftClick) {
+        event.preventDefault();
+        rangeSelectTo(threadKey, orderedProjectThreadKeys);
+        return;
+      }
+
+      if (currentSelectionCount > 0) {
+        clearSelection();
+      }
+      setSelectionAnchor(threadKey);
+      void navigate({
+        to: "/$environmentId/$threadId",
+        params: buildThreadRouteParams(threadRef),
+      });
+    },
+    [clearSelection, navigate, rangeSelectTo, setSelectionAnchor, toggleThreadSelection],
+  );
+  const handleFlatMultiSelectContextMenu = useCallback(
+    async (position: { x: number; y: number }) => {
+      const api = readLocalApi();
+      if (!api) return;
+      const threadKeys = [...useThreadSelectionStore.getState().selectedThreadKeys];
+      if (threadKeys.length === 0) return;
+      const count = threadKeys.length;
+
+      const clicked = await api.contextMenu.show(
+        [
+          { id: "mark-unread", label: `Mark unread (${count})` },
+          { id: "delete", label: `Delete (${count})`, destructive: true },
+        ],
+        position,
+      );
+
+      if (clicked === "mark-unread") {
+        for (const threadKey of threadKeys) {
+          const thread = sidebarThreadByKeyRef.current.get(threadKey);
+          markThreadUnread(threadKey, thread?.latestTurn?.completedAt);
+        }
+        clearSelection();
+        return;
+      }
+
+      if (clicked !== "delete") return;
+
+      if (appSettingsConfirmThreadDelete) {
+        const confirmed = await api.dialogs.confirm(
+          [
+            `Delete ${count} thread${count === 1 ? "" : "s"}?`,
+            "This permanently clears conversation history for these threads.",
+          ].join("\n"),
+        );
+        if (!confirmed) return;
+      }
+
+      const deletedThreadKeys = new Set(threadKeys);
+      for (const threadKey of threadKeys) {
+        const thread = sidebarThreadByKeyRef.current.get(threadKey);
+        if (!thread) continue;
+        await deleteThread(scopeThreadRef(thread.environmentId, thread.id), {
+          deletedThreadKeys,
+        });
+      }
+      removeFromSelection(threadKeys);
+    },
+    [
+      appSettingsConfirmThreadDelete,
+      clearSelection,
+      deleteThread,
+      markThreadUnread,
+      removeFromSelection,
+    ],
+  );
+  const handleFlatThreadContextMenu = useCallback(
+    async (threadRef: ScopedThreadRef, position: { x: number; y: number }) => {
+      const api = readLocalApi();
+      if (!api) return;
+      const threadKey = scopedThreadKey(threadRef);
+      const thread = sidebarThreadByKeyRef.current.get(threadKey) ?? null;
+      if (!thread) return;
+      const threadProject = projectByScopedKey.get(
+        scopedProjectKey(scopeProjectRef(thread.environmentId, thread.projectId)),
+      );
+      const threadWorkspacePath = thread.worktreePath ?? threadProject?.cwd ?? null;
+      const clicked = await api.contextMenu.show(
+        [
+          { id: "rename", label: "Rename thread" },
+          { id: "mark-unread", label: "Mark unread" },
+          { id: "copy-path", label: "Copy Path" },
+          { id: "copy-thread-id", label: "Copy Thread ID" },
+          { id: "delete", label: "Delete", destructive: true },
+        ],
+        position,
+      );
+
+      if (clicked === "rename") {
+        setRenamingThreadKey(threadKey);
+        setRenamingTitle(thread.title);
+        renamingCommittedRef.current = false;
+        return;
+      }
+
+      if (clicked === "mark-unread") {
+        markThreadUnread(threadKey, thread.latestTurn?.completedAt);
+        return;
+      }
+      if (clicked === "copy-path") {
+        if (!threadWorkspacePath) {
+          toastManager.add(
+            stackedThreadToast({
+              type: "error",
+              title: "Path unavailable",
+              description: "This thread does not have a workspace path to copy.",
+            }),
+          );
+          return;
+        }
+        copyPathToClipboard(threadWorkspacePath, { path: threadWorkspacePath });
+        return;
+      }
+      if (clicked === "copy-thread-id") {
+        copyThreadIdToClipboard(thread.id, { threadId: thread.id });
+        return;
+      }
+      if (clicked !== "delete") return;
+      if (appSettingsConfirmThreadDelete) {
+        const confirmed = await api.dialogs.confirm(
+          [
+            `Delete thread "${thread.title}"?`,
+            "This permanently clears conversation history for this thread.",
+          ].join("\n"),
+        );
+        if (!confirmed) {
+          return;
+        }
+      }
+      await deleteThread(threadRef);
+    },
+    [
+      appSettingsConfirmThreadDelete,
+      copyPathToClipboard,
+      copyThreadIdToClipboard,
+      deleteThread,
+      markThreadUnread,
+      projectByScopedKey,
+    ],
+  );
+
+  const threadDnDSensors = useSensors(
     useSensor(PointerSensor, {
       activationConstraint: { distance: 6 },
     }),
   );
-  const projectCollisionDetection = useCallback<CollisionDetection>((args) => {
+  const threadCollisionDetection = useCallback<CollisionDetection>((args) => {
     const pointerCollisions = pointerWithin(args);
     if (pointerCollisions.length > 0) {
       return pointerCollisions;
@@ -2874,51 +3537,17 @@ export default function Sidebar() {
 
     return closestCorners(args);
   }, []);
-
-  const handleProjectDragEnd = useCallback(
+  const manualThreadSorting = sidebarThreadSortOrder === "manual";
+  const handleThreadDragStart = useCallback((_event: DragStartEvent) => {}, []);
+  const handleThreadDragEnd = useCallback(
     (event: DragEndEvent) => {
-      if (sidebarProjectSortOrder !== "manual") {
-        dragInProgressRef.current = false;
-        return;
-      }
-      dragInProgressRef.current = false;
       const { active, over } = event;
       if (!over || active.id === over.id) return;
-      const activeProject = sidebarProjects.find((project) => project.projectKey === active.id);
-      const overProject = sidebarProjects.find((project) => project.projectKey === over.id);
-      if (!activeProject || !overProject) return;
-      const activeMemberKeys = activeProject.memberProjects.map(
-        (member) => member.physicalProjectKey,
-      );
-      const overMemberKeys = overProject.memberProjects.map((member) => member.physicalProjectKey);
-      reorderProjects(activeMemberKeys, overMemberKeys);
+      reorderThreads(String(active.id), String(over.id));
     },
-    [sidebarProjectSortOrder, reorderProjects, sidebarProjects],
+    [reorderThreads],
   );
-
-  const handleProjectDragStart = useCallback(
-    (_event: DragStartEvent) => {
-      if (sidebarProjectSortOrder !== "manual") {
-        return;
-      }
-      dragInProgressRef.current = true;
-      suppressProjectClickAfterDragRef.current = true;
-    },
-    [sidebarProjectSortOrder],
-  );
-
-  const handleProjectDragCancel = useCallback((_event: DragCancelEvent) => {
-    dragInProgressRef.current = false;
-  }, []);
-
-  const animatedProjectListsRef = useRef(new WeakSet<HTMLElement>());
-  const attachProjectListAutoAnimateRef = useCallback((node: HTMLElement | null) => {
-    if (!node || animatedProjectListsRef.current.has(node)) {
-      return;
-    }
-    autoAnimate(node, SIDEBAR_LIST_ANIMATION_OPTIONS);
-    animatedProjectListsRef.current.add(node);
-  }, []);
+  const handleThreadDragCancel = useCallback((_event: DragCancelEvent) => {}, []);
 
   const animatedThreadListsRef = useRef(new WeakSet<HTMLElement>());
   const attachThreadListAutoAnimateRef = useCallback((node: HTMLElement | null) => {
@@ -2930,83 +3559,110 @@ export default function Sidebar() {
   }, []);
 
   const visibleThreads = useMemo(
-    () => sidebarThreads.filter((thread) => thread.archivedAt === null),
-    [sidebarThreads],
+    () =>
+      sidebarThreads.filter((thread) => {
+        if (thread.archivedAt !== null) {
+          return false;
+        }
+        const physicalKey =
+          projectPhysicalKeyByScopedRef.get(
+            scopedProjectKey(scopeProjectRef(thread.environmentId, thread.projectId)),
+          ) ?? scopedProjectKey(scopeProjectRef(thread.environmentId, thread.projectId));
+        return effectiveSelectedProjectKeySet.has(physicalKey);
+      }),
+    [effectiveSelectedProjectKeySet, projectPhysicalKeyByScopedRef, sidebarThreads],
   );
-  const sortedProjects = useMemo(() => {
-    const sortableProjects = sidebarProjects.map((project) => ({
-      ...project,
-      id: project.projectKey,
-    }));
-    const sortableThreads = visibleThreads.map((thread) => {
-      const physicalKey =
-        projectPhysicalKeyByScopedRef.get(
-          scopedProjectKey(scopeProjectRef(thread.environmentId, thread.projectId)),
-        ) ?? scopedProjectKey(scopeProjectRef(thread.environmentId, thread.projectId));
-      return {
-        ...thread,
-        projectId: (physicalToLogicalKey.get(physicalKey) ?? physicalKey) as ProjectId,
-      };
-    });
-    return sortProjectsForSidebar(
-      sortableProjects,
-      sortableThreads,
-      sidebarProjectSortOrder,
-    ).flatMap((project) => {
-      const resolvedProject = sidebarProjectByKey.get(project.id);
-      return resolvedProject ? [resolvedProject] : [];
-    });
+  const flatThreadListExpanded = expandedThreadListsByProject.has(ALL_THREADS_LIST_KEY);
+  const flatThreadTintKeyByThreadKey = useMemo(
+    () =>
+      new Map(
+        visibleThreads.map((thread) => {
+          const physicalKey =
+            projectPhysicalKeyByScopedRef.get(
+              scopedProjectKey(scopeProjectRef(thread.environmentId, thread.projectId)),
+            ) ?? scopedProjectKey(scopeProjectRef(thread.environmentId, thread.projectId));
+          return [scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)), physicalKey];
+        }),
+      ),
+    [projectPhysicalKeyByScopedRef, visibleThreads],
+  );
+  const flatThreadLastVisitedAts = useUiStateStore(
+    useShallow((state) =>
+      visibleThreads.map(
+        (thread) =>
+          state.threadLastVisitedAtById[
+            scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id))
+          ] ?? null,
+      ),
+    ),
+  );
+  const {
+    flatHasOverflowingThreads,
+    flatHiddenThreadStatus,
+    flatOrderedThreadKeys,
+    flatRenderedThreads,
+    flatThreadCount,
+  } = useMemo(() => {
+    const sortedFlatThreads = manualThreadSorting
+      ? orderItemsByPreferredIds({
+          items: visibleThreads,
+          preferredIds: threadOrder,
+          getId: (thread) => scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)),
+        })
+      : sortThreads(visibleThreads, sidebarThreadSortOrder);
+    const lastVisitedAtByThreadKey = new Map(
+      visibleThreads.map((thread, index) => [
+        scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)),
+        flatThreadLastVisitedAts[index] ?? null,
+      ]),
+    );
+    const resolveFlatThreadStatus = (thread: SidebarThreadSummary) => {
+      const lastVisitedAt = lastVisitedAtByThreadKey.get(
+        scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)),
+      );
+      return resolveThreadStatusPill({
+        thread: {
+          ...thread,
+          ...(lastVisitedAt !== null && lastVisitedAt !== undefined ? { lastVisitedAt } : {}),
+        },
+      });
+    };
+    const hasOverflowingThreads =
+      !manualThreadSorting && sortedFlatThreads.length > THREAD_PREVIEW_LIMIT;
+    const renderedThreads =
+      flatThreadListExpanded || !hasOverflowingThreads
+        ? sortedFlatThreads
+        : sortedFlatThreads.slice(0, THREAD_PREVIEW_LIMIT);
+    const hiddenThreads =
+      flatThreadListExpanded || !hasOverflowingThreads
+        ? EMPTY_RENDERED_THREADS
+        : sortedFlatThreads.slice(THREAD_PREVIEW_LIMIT);
+
+    return {
+      flatHasOverflowingThreads: hasOverflowingThreads,
+      flatHiddenThreadStatus: resolveProjectStatusIndicator(
+        hiddenThreads.map((thread) => resolveFlatThreadStatus(thread)),
+      ),
+      flatOrderedThreadKeys: sortedFlatThreads.map((thread) =>
+        scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)),
+      ),
+      flatRenderedThreads: renderedThreads,
+      flatThreadCount: sortedFlatThreads.length,
+    };
   }, [
-    sidebarProjectSortOrder,
-    physicalToLogicalKey,
-    projectPhysicalKeyByScopedRef,
-    sidebarProjectByKey,
-    sidebarProjects,
+    flatThreadLastVisitedAts,
+    flatThreadListExpanded,
+    manualThreadSorting,
+    sidebarThreadSortOrder,
+    threadOrder,
     visibleThreads,
   ]);
-  const isManualProjectSorting = sidebarProjectSortOrder === "manual";
   const visibleSidebarThreadKeys = useMemo(
     () =>
-      sortedProjects.flatMap((project) => {
-        const projectThreads = sortThreads(
-          (threadsByProjectKey.get(project.projectKey) ?? []).filter(
-            (thread) => thread.archivedAt === null,
-          ),
-          sidebarThreadSortOrder,
-        );
-        const projectExpanded = projectExpandedById[project.projectKey] ?? true;
-        const activeThreadKey = routeThreadKey ?? undefined;
-        const pinnedCollapsedThread =
-          !projectExpanded && activeThreadKey
-            ? (projectThreads.find(
-                (thread) =>
-                  scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)) ===
-                  activeThreadKey,
-              ) ?? null)
-            : null;
-        const shouldShowThreadPanel = projectExpanded || pinnedCollapsedThread !== null;
-        if (!shouldShowThreadPanel) {
-          return [];
-        }
-        const isThreadListExpanded = expandedThreadListsByProject.has(project.projectKey);
-        const hasOverflowingThreads = projectThreads.length > THREAD_PREVIEW_LIMIT;
-        const previewThreads =
-          isThreadListExpanded || !hasOverflowingThreads
-            ? projectThreads
-            : projectThreads.slice(0, THREAD_PREVIEW_LIMIT);
-        const renderedThreads = pinnedCollapsedThread ? [pinnedCollapsedThread] : previewThreads;
-        return renderedThreads.map((thread) =>
-          scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)),
-        );
-      }),
-    [
-      sidebarThreadSortOrder,
-      expandedThreadListsByProject,
-      projectExpandedById,
-      routeThreadKey,
-      sortedProjects,
-      threadsByProjectKey,
-    ],
+      flatRenderedThreads.map((thread) =>
+        scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)),
+      ),
+    [flatRenderedThreads],
   );
   const threadJumpCommandByKey = useMemo(() => {
     const mapping = new Map<string, NonNullable<ReturnType<typeof threadJumpCommandForIndex>>>();
@@ -3320,34 +3976,52 @@ export default function Sidebar() {
             desktopUpdateButtonAction={desktopUpdateButtonAction}
             desktopUpdateButtonDisabled={desktopUpdateButtonDisabled}
             handleDesktopUpdateButtonClick={handleDesktopUpdateButtonClick}
-            projectSortOrder={sidebarProjectSortOrder}
             threadSortOrder={sidebarThreadSortOrder}
-            projectGroupingMode={sidebarProjectGroupingMode}
             updateSettings={updateSettings}
             openAddProject={openAddProjectCommandPalette}
-            isManualProjectSorting={isManualProjectSorting}
-            projectDnDSensors={projectDnDSensors}
-            projectCollisionDetection={projectCollisionDetection}
-            handleProjectDragStart={handleProjectDragStart}
-            handleProjectDragEnd={handleProjectDragEnd}
-            handleProjectDragCancel={handleProjectDragCancel}
-            handleNewThread={handleNewThread}
-            archiveThread={archiveThread}
-            deleteThread={deleteThread}
-            sortedProjects={sortedProjects}
-            expandedThreadListsByProject={expandedThreadListsByProject}
-            activeRouteProjectKey={activeRouteProjectKey}
+            projectFilterSummary={projectFilterSummary}
+            projectFilterOptions={projectFilterOptions}
+            selectedProjectKeySet={effectiveSelectedProjectKeySet}
+            allProjectsSelected={allProjectsSelected}
+            handleToggleAllProjects={handleToggleAllProjects}
+            handleToggleProjectFilter={handleToggleProjectFilter}
+            flatThreadListExpanded={flatThreadListExpanded}
+            flatHasOverflowingThreads={flatHasOverflowingThreads}
+            flatHiddenThreadStatus={flatHiddenThreadStatus}
+            flatOrderedThreadKeys={flatOrderedThreadKeys}
+            flatRenderedThreads={flatRenderedThreads}
+            flatThreadTintKeyByThreadKey={flatThreadTintKeyByThreadKey}
+            flatThreadCount={flatThreadCount}
+            handleFlatThreadClick={handleFlatThreadClick}
+            handleFlatMultiSelectContextMenu={handleFlatMultiSelectContextMenu}
+            handleFlatThreadContextMenu={handleFlatThreadContextMenu}
+            commitFlatThreadRename={commitFlatThreadRename}
+            cancelFlatThreadRename={cancelFlatThreadRename}
+            attemptFlatArchiveThread={attemptFlatArchiveThread}
+            clearThreadSelection={clearSelection}
+            navigateToThread={navigateToThread}
+            renamingThreadKey={renamingThreadKey}
+            renamingTitle={renamingTitle}
+            setRenamingTitle={setRenamingTitle}
+            renamingInputRef={renamingInputRef}
+            renamingCommittedRef={renamingCommittedRef}
+            confirmingArchiveThreadKey={confirmingArchiveThreadKey}
+            setConfirmingArchiveThreadKey={setConfirmingArchiveThreadKey}
+            confirmArchiveButtonRefs={confirmArchiveButtonRefs}
+            appSettingsConfirmThreadArchive={appSettingsConfirmThreadArchive}
+            openPrLink={openPrLink}
+            manualThreadSorting={manualThreadSorting}
+            threadDnDSensors={threadDnDSensors}
+            threadCollisionDetection={threadCollisionDetection}
+            handleThreadDragStart={handleThreadDragStart}
+            handleThreadDragEnd={handleThreadDragEnd}
+            handleThreadDragCancel={handleThreadDragCancel}
             routeThreadKey={routeThreadKey}
-            newThreadShortcutLabel={newThreadShortcutLabel}
             commandPaletteShortcutLabel={commandPaletteShortcutLabel}
             threadJumpLabelByKey={visibleThreadJumpLabelByKey}
             attachThreadListAutoAnimateRef={attachThreadListAutoAnimateRef}
             expandThreadListForProject={expandThreadListForProject}
             collapseThreadListForProject={collapseThreadListForProject}
-            dragInProgressRef={dragInProgressRef}
-            suppressProjectClickAfterDragRef={suppressProjectClickAfterDragRef}
-            suppressProjectClickForContextMenuRef={suppressProjectClickForContextMenuRef}
-            attachProjectListAutoAnimateRef={attachProjectListAutoAnimateRef}
             projectsLength={projects.length}
           />
 

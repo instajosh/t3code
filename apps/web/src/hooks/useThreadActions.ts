@@ -22,9 +22,11 @@ import { buildThreadRouteParams, resolveThreadRouteRef } from "../threadRoutes";
 import { formatWorktreePathForDisplay, getOrphanedWorktreePathForThread } from "../worktreeCleanup";
 import { stackedThreadToast, toastManager } from "../components/ui/toast";
 import { useSettings } from "./useSettings";
+import { useUiStateStore } from "../uiStateStore";
 
 export function useThreadActions() {
   const sidebarThreadSortOrder = useSettings((settings) => settings.sidebarThreadSortOrder);
+  const sidebarThreadOrder = useUiStateStore((state) => state.threadOrder);
   const confirmThreadDelete = useSettings((settings) => settings.confirmThreadDelete);
   const clearComposerDraftForThread = useComposerDraftStore((store) => store.clearDraftThread);
   const clearProjectDraftThreadById = useComposerDraftStore(
@@ -164,11 +166,19 @@ export function useThreadActions() {
       const shouldNavigateToFallback =
         currentRouteThreadRef?.threadId === threadRef.threadId &&
         currentRouteThreadRef.environmentId === threadRef.environmentId;
+      const preferredThreadIds =
+        sidebarThreadSortOrder === "manual"
+          ? sidebarThreadOrder.flatMap((threadKey) => {
+              const ref = parseScopedThreadKey(threadKey);
+              return ref && ref.environmentId === threadRef.environmentId ? [ref.threadId] : [];
+            })
+          : undefined;
       const fallbackThreadId = getFallbackThreadIdAfterDelete({
         threads,
         deletedThreadId: threadRef.threadId,
         deletedThreadIds,
         sortOrder: sidebarThreadSortOrder,
+        ...(preferredThreadIds === undefined ? {} : { preferredThreadIds }),
       });
       await api.orchestration.dispatchCommand({
         type: "thread.delete",
@@ -242,6 +252,7 @@ export function useThreadActions() {
       router,
       queryClient,
       resolveThreadTarget,
+      sidebarThreadOrder,
       sidebarThreadSortOrder,
     ],
   );
