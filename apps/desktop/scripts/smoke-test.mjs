@@ -34,6 +34,8 @@ child.on("exit", () => {
   clearTimeout(timeout);
 
   const fatalPatterns = [
+    "Electron failed to install correctly",
+    "Electron runtime assets are missing",
     "Cannot find module",
     "MODULE_NOT_FOUND",
     "Refused to execute",

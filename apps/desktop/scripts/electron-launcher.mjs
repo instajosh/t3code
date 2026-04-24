@@ -27,6 +27,38 @@ const repoRoot = resolve(desktopDir, "..", "..");
 const defaultIconPath = join(desktopDir, "resources", "icon.icns");
 const developmentMacIconPngPath = join(repoRoot, "assets", "dev", "blueprint-macos-1024.png");
 
+function resolveInstalledElectronBinaryPath(electronPackageDir) {
+  const executablePathFile = join(electronPackageDir, "path.txt");
+  if (!existsSync(executablePathFile)) {
+    return null;
+  }
+
+  const executableRelativePath = readFileSync(executablePathFile, "utf8").trim();
+  if (!executableRelativePath) {
+    return null;
+  }
+
+  if (process.env.ELECTRON_OVERRIDE_DIST_PATH) {
+    return join(process.env.ELECTRON_OVERRIDE_DIST_PATH, executableRelativePath);
+  }
+
+  return join(electronPackageDir, "dist", executableRelativePath);
+}
+
+function resolveElectronPackageDir(require) {
+  return dirname(require.resolve("electron/package.json"));
+}
+
+function createMissingElectronInstallError(electronPackageDir) {
+  return new Error(
+    [
+      `Electron runtime assets are missing from ${electronPackageDir}.`,
+      "Run `bun install` so Bun can execute Electron's install script and download the desktop runtime.",
+      "This repo expects `electron` to be listed in root `trustedDependencies` for Bun-managed installs.",
+    ].join(" "),
+  );
+}
+
 function setPlistString(plistPath, key, value) {
   const replaceResult = spawnSync("plutil", ["-replace", key, "-string", value, plistPath], {
     encoding: "utf8",
@@ -164,7 +196,12 @@ function buildMacLauncher(electronBinaryPath) {
 
 export function resolveElectronPath() {
   const require = createRequire(import.meta.url);
-  const electronBinaryPath = require("electron");
+  const electronPackageDir = resolveElectronPackageDir(require);
+  const electronBinaryPath = resolveInstalledElectronBinaryPath(electronPackageDir);
+
+  if (!electronBinaryPath || !existsSync(electronBinaryPath)) {
+    throw createMissingElectronInstallError(electronPackageDir);
+  }
 
   if (process.platform !== "darwin") {
     return electronBinaryPath;
