@@ -65,6 +65,16 @@ function isNotGitRepositoryError(error: GitCommandError): boolean {
   return error.message.toLowerCase().includes("not a git repository");
 }
 
+function isMissingGitCwdError(error: GitCommandError): boolean {
+  const normalized = `${error.detail}\n${error.message}`.toLowerCase();
+  return (
+    normalized.includes("no such file or directory") ||
+    normalized.includes("notfound: filesystem.access") ||
+    normalized.includes("enoent") ||
+    normalized.includes("not a directory")
+  );
+}
+
 interface OpenPrInfo {
   number: number;
   title: string;
@@ -648,7 +658,25 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
     aheadCount: 0,
     behindCount: 0,
   } satisfies GitStatusDetails;
+  const nonRepositoryLocalStatus = {
+    isRepo: false,
+    hasOriginRemote: false,
+    isDefaultBranch: false,
+    branch: null,
+    hasWorkingTreeChanges: false,
+    workingTree: { files: [], insertions: 0, deletions: 0 },
+  } satisfies GitStatusLocalResult;
+  const isInsideWorkTree = Effect.fn("isInsideWorkTree")(function* (cwd: string) {
+    return yield* gitCore.isInsideWorkTree(cwd).pipe(
+      Effect.catchIf(isMissingGitCwdError, () => Effect.succeed(false)),
+      Effect.catchIf(isNotGitRepositoryError, () => Effect.succeed(false)),
+    );
+  });
   const readLocalStatus = Effect.fn("readLocalStatus")(function* (cwd: string) {
+    if (!(yield* isInsideWorkTree(cwd))) {
+      return nonRepositoryLocalStatus;
+    }
+
     const details = yield* gitCore
       .statusDetailsLocal(cwd)
       .pipe(
@@ -675,6 +703,10 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
   const invalidateLocalStatusResultCache = (cwd: string) =>
     Cache.invalidate(localStatusResultCache, normalizeStatusCacheKey(cwd));
   const readRemoteStatus = Effect.fn("readRemoteStatus")(function* (cwd: string) {
+    if (!(yield* isInsideWorkTree(cwd))) {
+      return null;
+    }
+
     const details = yield* gitCore
       .statusDetails(cwd)
       .pipe(Effect.catchIf(isNotGitRepositoryError, () => Effect.succeed(null)));
